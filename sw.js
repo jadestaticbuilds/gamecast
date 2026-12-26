@@ -1,4 +1,4 @@
-// GameCast Stage 1 — split-file stitch worker (pattern from pocket-posse-2d).
+// GameCast Stage 2 — split-file stitch worker (pattern from pocket-posse-2d).
 const PARTS = { "index.wasm": 3 };
 const TYPES = { "index.wasm": "application/wasm" };
 
