@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
-<title>GameCast Stage 0</title>
+<title>GameCast</title>
 <style>
-  html, body { margin: 0; padding: 0; background: #0d120f; color: #d8f3e3;
+  html, body { margin: 0; padding: 0; background: #07090a; color: #d8f3e3;
     font-family: system-ui, sans-serif; height: 100%;
     -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   #msg { position: absolute; inset: 0; display: flex; align-items: center;
@@ -13,11 +13,11 @@
 </style>
 </head>
 <body>
-<div id="msg">Loading GameCast Stage 0…</div>
+<div id="msg">Loading GameCast…</div>
 <script>
   const msg = document.getElementById("msg");
   if (!("serviceWorker" in navigator)) {
-    msg.textContent = "This proof needs a modern browser with service workers enabled.";
+    msg.textContent = "GameCast needs a modern browser with service workers enabled.";
   } else {
     navigator.serviceWorker.register("sw.js").then(() => {
       if (navigator.serviceWorker.controller) {
