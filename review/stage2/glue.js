@@ -1,0 +1,1212 @@
+// GameCast Stage 2 — Route B page glue.
+// The mGBA core (gc-core.js / gc-core.wasm, single-threaded, no
+// SharedArrayBuffer) runs beside the Godot handheld in the same page.
+// This file owns the core: ROM loading (bundled + load-your-own), the
+// boot emblem sweep drawn on the screen canvas, frame pacing, drawing
+// to the #gc-screen canvas, keyboard input, SRAM persistence, screen
+// filters, the rewind ring, save-anywhere slots, export/import, and
+// the window.GC* API the handheld calls through JavaScriptBridge.
+//
+// Stage 2 additions (SPEC section 4/6):
+// - SAVE-ANYWHERE SLOTS: 4 slots + quicksave per game, stored in
+//   IndexedDB (localStorage's ~5 MB string quota is too small for
+//   5 x ~397 KB states per game and base64 would inflate them by a
+//   third; IndexedDB stores raw bytes with a far larger quota).
+//   Records are versioned (v=1) and tagged with the ROM's game code;
+//   a state made by a different game is refused, never loaded.
+// - GAME SAVE vs SAVE ANYWHERE: SRAM ("game save") stays in
+//   localStorage as in Stage 1, now with a change-detected "updated
+//   at" timestamp. A save-anywhere state carries the game save as of
+//   its moment; loading one whose game save is OLDER than the current
+//   game save asks the player which game save to keep
+//   (window.GCResolveSramChoice), never silently overwrites.
+// - REWIND: hold-to-rewind. Snapshot ring: a full keyframe plus
+//   run-deltas every 6 core frames, in segments of 100 so old
+//   segments drop whole. HARD CAP: 64 MB of ring data. GCStats
+//   reports the measured span; the machine's label states the real
+//   number (live span, capped by the measured bytes/frame rate).
+// - FILTERS: smoothed (default) / sharp pixels / soft CRT (scanline
+//   overlay). Display-only; persisted per device; never touches the
+//   core.
+// - EXPORT / IMPORT: one JSON file per game (magic "GAMECAST-EXPORT",
+//   version 1) holding the game save, all save-anywhere slots, and
+//   settings. Import validates magic, version, and game identity
+//   before touching storage.
+//
+// States: "idle" (shelf up, standby emblem on the screen), "boot"
+// (emblem sweep playing), "game" (a cartridge is running), "error"
+// (a cartridge was refused; message drawn on the screen).
+(function () {
+  "use strict";
+
+  var W = 240, H = 160;
+  var KEY = { A: 1, B: 2, SELECT: 4, START: 8, RIGHT: 16, LEFT: 32, UP: 64, DOWN: 128, R: 256, L: 512 };
+  var ROMS = { "pocket-posse": "pocket-posse.gba", "lone-star-legend": "lone-star-legend.gba" };
+  var UNSUPPORTED = "This cartridge isn't supported by GameCast";
+  var SLOT_NAMES = ["quick", "1", "2", "3", "4"];
+  var STATE_VERSION = 1;
+  var EXPORT_MAGIC = "GAMECAST-EXPORT";
+  var EXPORT_VERSION = 1;
+  var GBA_FPS = 59.7275;
+
+  var M = null;              // emscripten module
+  var api = {};              // cwrapped core functions
+  var ready = false;
+  var currentRom = null;     // ROM key: bundled name or "file:<code>"
+  var currentCode = "";      // GBA game code of the loaded ROM
+  var speed = 1;             // 1, 2 or 4 emulated frames per 60fps tick
+  var touchMask = 0;         // keys held via Godot deck buttons
+  var kbMask = 0;            // keys held via physical keyboard
+  var framesTotal = 0;
+  var statFrames = 0, statCoreMs = 0;
+  var statFps = 0, statCoreMsAvg = 0, statLastT = performance.now();
+  var gameTitle = "";
+  var state = "idle";        // idle | boot | game | error
+  var message = "";
+  var screenRect = null;     // [fx, fy, fw, fh] fractions of the window
+  var screenVisible = true;
+  var pendingLoad = null;    // function -> Promise<bool>, run after sweep
+  var sweepT0 = 0;
+  var SWEEP_MS = 1500;
+
+  // Player-facing one-shot messages (Godot polls GCStats for msgSeq).
+  var msg = "", msgSeq = 0;
+  function say(text) { msg = text; msgSeq++; log("say:", text); }
+
+  var screen = document.getElementById("gc-screen");
+  var sctx = screen ? screen.getContext("2d") : null;
+  var off = document.createElement("canvas");
+  off.width = W; off.height = H;
+  var offCtx = off.getContext("2d");
+  var img = offCtx.createImageData(W, H);
+
+  // CRT overlay: scanlines, positioned with the screen by applyScreen.
+  var crt = document.createElement("div");
+  crt.id = "gc-crt";
+  crt.style.cssText = "position:fixed;z-index:6;pointer-events:none;display:none;" +
+    "border-radius:3px;background:repeating-linear-gradient(0deg," +
+    "rgba(0,0,0,0.30) 0px, rgba(0,0,0,0.30) 1px, rgba(0,0,0,0) 1px, rgba(0,0,0,0) 3px);";
+  if (screen && screen.parentNode) screen.parentNode.appendChild(crt);
+
+  var emblem = new Image();
+  emblem.src = "emblem.png";
+  emblem.addEventListener("load", function () { redrawStatic(); });
+
+  function log() { console.log.apply(console, ["[gamecast]"].concat([].slice.call(arguments))); }
+
+  function cwrapAll() {
+    var sig = {
+      gc_alloc: ["number", ["number"]], gc_free: [null, ["number"]],
+      gc_load_rom: ["number", ["number", "number"]],
+      gc_run_frame: [null, []], gc_frame_rgba: ["number", []],
+      gc_set_keys: [null, ["number"]], gc_frame_counter: ["number", []],
+      gc_state_size: ["number", []], gc_save_state: ["number", ["number"]],
+      gc_load_state: ["number", ["number", "number"]],
+      gc_sram_size: ["number", []], gc_sram_ptr: ["number", []],
+      gc_sram_restore: ["number", ["number", "number"]]
+    };
+    for (var n in sig) api[n] = M.cwrap(n, sig[n][0], sig[n][1]);
+    api.gc_game_code = M.cwrap("gc_game_code", null, ["number"]);
+    api.gc_game_title = M.cwrap("gc_game_title", null, ["number"]);
+  }
+
+  function readAscii(ptr, len) {
+    var s = "";
+    for (var i = 0; i < len; i++) {
+      var c = M.HEAPU8[ptr + i];
+      if (c === 0) break;
+      s += String.fromCharCode(c);
+    }
+    return s;
+  }
+
+  // ---- tiny guarded storage helpers (settings live here too) ----
+  window.GCStoreGet = function (k) {
+    try { return localStorage.getItem(k) || ""; } catch (e) { return ""; }
+  };
+  window.GCStoreSet = function (k, v) {
+    try { localStorage.setItem(k, v); } catch (e) { /* storage blocked */ }
+  };
+  function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* blocked */ } }
+  function lsDel(k) { try { localStorage.removeItem(k); } catch (e) { /* blocked */ } }
+
+  function fnvHash(bytes) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < bytes.length; i++) {
+      h ^= bytes[i];
+      h = (h * 0x01000193) >>> 0;
+    }
+    return ("0000000" + h.toString(16)).slice(-8);
+  }
+  function bytesToB64(bytes) {
+    var bin = "";
+    for (var i = 0; i < bytes.length; i += 8192)
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    return btoa(bin);
+  }
+  function b64ToBytes(b64) {
+    var bin = atob(b64);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  // ---- core state capture / restore (byte level) ----
+  function captureState() {
+    if (!ready || !currentRom) return null;
+    var size = api.gc_state_size();
+    var ptr = api.gc_alloc(size);
+    var ok = api.gc_save_state(ptr);
+    var out = null;
+    if (ok) out = new Uint8Array(M.HEAPU8.subarray(ptr, ptr + size));
+    api.gc_free(ptr);
+    return out;
+  }
+  function applyState(bytes) {
+    if (!bytes || !bytes.length) return false;
+    var ptr = api.gc_alloc(bytes.length);
+    M.HEAPU8.set(bytes, ptr);
+    var ok = api.gc_load_state(ptr, bytes.length);
+    api.gc_free(ptr);
+    return !!ok;
+  }
+  function readSramBytes() {
+    // gc_sram_size() clones the savedata out of the core (wrapper API);
+    // gc_sram_ptr() points at that clone. Reading never disturbs play.
+    var size = api.gc_sram_size();
+    var ptr = api.gc_sram_ptr();
+    if (!size || !ptr) return new Uint8Array(0);
+    return new Uint8Array(M.HEAPU8.subarray(ptr, ptr + size));
+  }
+  function restoreSramBytes(bytes) {
+    if (!bytes || !bytes.length) return false;
+    var ptr = api.gc_alloc(bytes.length);
+    M.HEAPU8.set(bytes, ptr);
+    var ok = api.gc_sram_restore(ptr, bytes.length);
+    api.gc_free(ptr);
+    return !!ok;
+  }
+
+  // ---- SRAM persistence (guarded; browser storage can be unavailable) ----
+  // "gamecast.sram.<rom>"    base64 game save
+  // "gamecast.sramts.<rom>" ms timestamp of the last CHANGE to that save
+  // "gamecast.sramhash.<rom>" FNV hash of the stored save
+  function sramKey() { return "gamecast.sram." + currentRom; }
+  function sramTs() { return parseInt(lsGet("gamecast.sramts." + currentRom) || "0", 10) || 0; }
+  function persistSram() {
+    if (!ready || !currentRom) return;
+    try {
+      var bytes = readSramBytes();
+      if (!bytes.length) return;
+      var h = fnvHash(bytes);
+      if (lsGet("gamecast.sramhash." + currentRom) === h) return; // unchanged
+      lsSet(sramKey(), bytesToB64(bytes));
+      lsSet("gamecast.sramhash." + currentRom, h);
+      lsSet("gamecast.sramts." + currentRom, String(Date.now()));
+    } catch (e) { /* storage unavailable or evicted: game still runs */ }
+  }
+  function restoreSram() {
+    if (!currentRom) return;
+    try {
+      var b64 = lsGet(sramKey());
+      if (!b64) return;
+      var bytes = b64ToBytes(b64);
+      var size = api.gc_sram_size();
+      if (bytes.length !== size) return;
+      if (restoreSramBytes(bytes)) {
+        // Baseline: the restored save is not "newer", it is the save.
+        lsSet("gamecast.sramhash." + currentRom, fnvHash(bytes));
+        log("SRAM restored for", currentRom, bytes.length, "bytes");
+      }
+    } catch (e) { /* ignore: no save yet or storage blocked */ }
+  }
+  // mGBA allocates the savedata lazily: gc_sram_size() is 0 until the
+  // game first touches SRAM, so the restore attempted at ROM load
+  // finds nothing to write into. While this flag is set, the main
+  // loop retries the restore every tick until the savedata exists.
+  var sramRestorePending = false;
+
+  // ---- IndexedDB: save-anywhere slots ----
+  var idb = null;
+  function idbOpen() {
+    return new Promise(function (resolve, reject) {
+      if (idb) { resolve(idb); return; }
+      var rq;
+      try { rq = indexedDB.open("gamecast", 1); } catch (e) { reject(e); return; }
+      rq.onupgradeneeded = function () {
+        if (!rq.result.objectStoreNames.contains("states"))
+          rq.result.createObjectStore("states");
+      };
+      rq.onsuccess = function () { idb = rq.result; resolve(idb); };
+      rq.onerror = function () { reject(rq.error); };
+    });
+  }
+  function idbReq(mode, makeReq) {
+    return idbOpen().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction("states", mode);
+        var store = tx.objectStore("states");
+        var rq = makeReq(store);
+        var val;
+        rq.onsuccess = function () { val = rq.result; };
+        rq.onerror = function () { reject(rq.error); };
+        tx.oncomplete = function () { resolve(val); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    });
+  }
+  function stateKey(romKey, slot) { return "state|" + romKey + "|" + slot; }
+  function idbGetState(romKey, slot) {
+    return idbReq("readonly", function (s) { return s.get(stateKey(romKey, slot)); })
+      .then(function (r) { return r || null; })
+      .catch(function () { return null; });
+  }
+  function idbPutState(romKey, slot, rec) {
+    return idbReq("readwrite", function (s) { return s.put(rec, stateKey(romKey, slot)); })
+      .then(function () { return true; })
+      .catch(function () { return false; });
+  }
+
+  // Slot metadata cache for the current game (Godot renders rows from it).
+  var slotCache = { romKey: null, slots: {} };
+  function refreshSlotCache() {
+    var rom = currentRom;
+    if (!rom) { slotCache = { romKey: null, slots: {} }; return Promise.resolve(); }
+    var jobs = SLOT_NAMES.map(function (slot) {
+      return idbGetState(rom, slot).then(function (rec) {
+        return [slot, rec ? { savedAt: rec.savedAt, frame: rec.frame, v: rec.v } : null];
+      });
+    });
+    return Promise.all(jobs).then(function (pairs) {
+      if (currentRom !== rom) return; // game changed under us
+      var slots = {};
+      pairs.forEach(function (p) { slots[p[0]] = p[1]; });
+      slotCache = { romKey: rom, slots: slots };
+    });
+  }
+
+  // ---- save-anywhere slots ----
+  var pendingSram = null; // { bytes, slot, curSram } awaiting the choice
+
+  function saveSlotInternal(slot) {
+    slot = String(slot);
+    if (!ready || !currentRom || state !== "game")
+      return Promise.resolve({ ok: false, why: "nogame" });
+    if (rewinding) return Promise.resolve({ ok: false, why: "rewinding" });
+    var bytes = captureState();
+    if (!bytes) return Promise.resolve({ ok: false, why: "capture" });
+    persistSram();
+    var sram = readSramBytes();
+    var rec = {
+      v: STATE_VERSION,
+      gameCode: currentCode,
+      romKey: currentRom,
+      slot: slot,
+      savedAt: Date.now(),
+      frame: framesTotal,
+      sramTs: sramTs(),
+      sramHash: fnvHash(sram),
+      // The point's own game save, stored alongside the state: the
+      // core's savestate bytes do NOT contain SRAM (verified against
+      // the wrapper), so without this copy a load could never bring
+      // the point's game save back.
+      sram: sram,
+      data: bytes
+    };
+    return idbPutState(currentRom, slot, rec).then(function (ok) {
+      refreshSlotCache();
+      if (ok) {
+        say(slot === "quick"
+          ? "Quicksaved. This moment is stored on this device."
+          : "Saved to save-anywhere slot " + slot + ".");
+      } else {
+        say("Could not save. Device storage is unavailable.");
+      }
+      return { ok: ok };
+    });
+  }
+
+  function finishLoad(bytes, slotName, rec) {
+    if (!applyState(bytes)) {
+      say("That save-anywhere point could not be loaded.");
+      return { ok: false, why: "apply" };
+    }
+    ringClear();
+    // The point's game save becomes the current one (records made by
+    // this build carry their SRAM; older records without one leave
+    // the current game save in place).
+    if (rec && rec.sram && rec.sram.length) restoreSramBytes(rec.sram);
+    persistSram();
+    say("Save-anywhere point loaded" + (slotName ? " (slot " + slotName + ")." : "."));
+    return { ok: true };
+  }
+
+  function loadSlotInternal(slot) {
+    slot = String(slot);
+    if (!ready || !currentRom || state !== "game")
+      return Promise.resolve({ ok: false, why: "nogame" });
+    if (rewinding) return Promise.resolve({ ok: false, why: "rewinding" });
+    return idbGetState(currentRom, slot).then(function (rec) {
+      if (!rec) {
+        say(slot === "quick" ? "No quicksave yet." : "Save-anywhere slot " + slot + " is empty.");
+        return { ok: false, why: "empty" };
+      }
+      if (rec.v !== STATE_VERSION) {
+        say("That save-anywhere point was made by a different GameCast version.");
+        return { ok: false, why: "version" };
+      }
+      if (rec.gameCode !== currentCode) {
+        say("That save-anywhere point belongs to a different game.");
+        return { ok: false, why: "wronggame" };
+      }
+      // Game-save protection: if the current game save has changed
+      // since this point was saved AND is newer than the game save
+      // inside the point, the player chooses which one to keep.
+      var curSram = readSramBytes();
+      var curHash = fnvHash(curSram);
+      if (curHash !== rec.sramHash && sramTs() > (rec.sramTs || 0)) {
+        pendingSram = { bytes: rec.data, slot: slot, curSram: curSram, recSram: rec.sram || null };
+        paused = true; // the game waits while the player decides
+        say("Your game save is newer than this save-anywhere point. Choose which game save to keep.");
+        return { ok: false, why: "sram-choice" };
+      }
+      return finishLoad(rec.data, slot === "quick" ? "" : slot, rec);
+    });
+  }
+
+  function resolveSramChoice(keepCurrent) {
+    if (!pendingSram) return Promise.resolve({ ok: false, why: "nopending" });
+    var p = pendingSram;
+    pendingSram = null;
+    paused = false;
+    if (!applyState(p.bytes)) {
+      say("That save-anywhere point could not be loaded.");
+      return Promise.resolve({ ok: false, why: "apply" });
+    }
+    ringClear();
+    if (keepCurrent) {
+      restoreSramBytes(p.curSram);
+      // The kept save is already the stored one; pin its hash baseline
+      // so the next persist does not mistake it for a fresh change.
+      lsSet("gamecast.sramhash." + currentRom, fnvHash(p.curSram));
+      say("Point loaded. Your newer game save was kept.");
+    } else {
+      // Bring back the game save the point itself was saved with.
+      if (p.recSram && p.recSram.length) restoreSramBytes(p.recSram);
+      persistSram();
+      say("Point loaded with its own game save.");
+    }
+    return Promise.resolve({ ok: true });
+  }
+
+  // ---- rewind ring ----
+  // Snapshot every RW_EVERY core frames. Each segment holds one full
+  // keyframe followed by run-deltas against the previous snapshot;
+  // segments drop whole when the hard cap is exceeded, so a delta
+  // chain is never orphaned. rwLastBytes is the newest snapshot.
+  var RW_EVERY = 6;
+  var RW_SEG = 100;
+  var RW_CAP = 64 * 1024 * 1024; // hard cap on ring data bytes
+  var ring = [];                 // [{key, deltas:[], frames:[], bytes}]
+  var ringBytes = 0, ringSnaps = 0;
+  var rwLastBytes = null, rwLastFrame = -1;
+  var rewinding = false;
+  var rwSi = 0, rwNi = 0, rwNextAt = 0;
+
+  function encodeDelta(prev, cur) {
+    // Runs of differing bytes; zero-gaps of <=8 bytes are folded into
+    // the run (cheaper than a new run header). Format per run:
+    // varint skip, varint len, len raw bytes of cur.
+    var runs = [];
+    var i = 0, n = cur.length, runStart = -1, lastDiff = -1;
+    for (i = 0; i < n; i++) {
+      if (cur[i] !== prev[i]) {
+        if (runStart < 0) runStart = i;
+        lastDiff = i;
+      } else if (runStart >= 0 && i - lastDiff > 8) {
+        runs.push([runStart, lastDiff + 1]);
+        runStart = -1;
+      }
+    }
+    if (runStart >= 0) runs.push([runStart, lastDiff + 1]);
+    // Serialize: u32 run count, then per run varint skip (from the
+    // previous run's end), varint length, and the raw bytes of cur.
+    var parts = [];
+    var prevEnd = 0;
+    var total = 4;
+    var head = new Uint8Array(4);
+    new DataView(head.buffer).setUint32(0, runs.length, true);
+    parts.push(head);
+    runs.forEach(function (r) {
+      var skip = r[0] - prevEnd;
+      var len = r[1] - r[0];
+      var hdr = [];
+      var v = skip;
+      do { var b = v & 0x7F; v >>>= 7; hdr.push(v ? b | 0x80 : b); } while (v);
+      v = len;
+      do { b = v & 0x7F; v >>>= 7; hdr.push(v ? b | 0x80 : b); } while (v);
+      var hb = new Uint8Array(hdr);
+      parts.push(hb);
+      parts.push(cur.subarray(r[0], r[1]));
+      total += hb.length + len;
+      prevEnd = r[1];
+    });
+    var out = new Uint8Array(total);
+    var off = 0;
+    parts.forEach(function (p) { out.set(p, off); off += p.length; });
+    return out;
+  }
+  function applyDelta(base, delta) {
+    var count = new DataView(delta.buffer, delta.byteOffset).getUint32(0, true);
+    var pos = 4, end = 0;
+    function readVarint() {
+      var v = 0, s = 0, b;
+      do { b = delta[pos++]; v |= (b & 0x7F) << s; s += 7; } while (b & 0x80);
+      return v >>> 0;
+    }
+    for (var i = 0; i < count; i++) {
+      end += readVarint();
+      var len = readVarint();
+      base.set(delta.subarray(pos, pos + len), end);
+      pos += len;
+      end += len;
+    }
+    return base;
+  }
+  function ringClear() {
+    ring = []; ringBytes = 0; ringSnaps = 0;
+    rwLastBytes = null; rwLastFrame = -1;
+    rewinding = false;
+  }
+  function ringPush(bytes, coreFrame) {
+    var seg = ring[ring.length - 1];
+    if (!seg || seg.frames.length >= RW_SEG) {
+      seg = { key: bytes, deltas: [], frames: [coreFrame], bytes: bytes.length };
+      ring.push(seg);
+      ringBytes += bytes.length;
+    } else {
+      var d = encodeDelta(rwLastBytes, bytes);
+      seg.deltas.push(d);
+      seg.frames.push(coreFrame);
+      seg.bytes += d.length;
+      ringBytes += d.length;
+    }
+    ringSnaps++;
+    rwLastBytes = bytes;
+    rwLastFrame = coreFrame;
+    while (ringBytes > RW_CAP && ring.length > 1) {
+      var old = ring.shift();
+      ringBytes -= old.bytes;
+      ringSnaps -= old.frames.length;
+    }
+  }
+  function ringBytesAt(si, ni) {
+    var seg = ring[si];
+    var out = new Uint8Array(seg.key);
+    for (var i = 0; i < ni; i++) applyDelta(out, seg.deltas[i]);
+    return out;
+  }
+  function ringSpanFrames() {
+    if (!ring.length) return 0;
+    var first = ring[0].frames[0];
+    var lastSeg = ring[ring.length - 1];
+    var last = lastSeg.frames[lastSeg.frames.length - 1];
+    return Math.max(0, last - first);
+  }
+  function rewindInfo() {
+    var span = ringSpanFrames();
+    var seconds = span / GBA_FPS;
+    var capSeconds = seconds;
+    if (span > 0 && ringBytes > 0) {
+      var bytesPerFrame = ringBytes / span;
+      capSeconds = (RW_CAP / bytesPerFrame) / GBA_FPS;
+    }
+    return {
+      snaps: ringSnaps, bytes: ringBytes, cap: RW_CAP,
+      seconds: Math.floor(Math.min(seconds, capSeconds)),
+      spanSeconds: +seconds.toFixed(1),
+      capSeconds: +capSeconds.toFixed(1),
+      active: rewinding
+    };
+  }
+  function rewindShow() {
+    var b = ringBytesAt(rwSi, rwNi);
+    api.gc_set_keys(0);
+    applyState(b);
+    api.gc_run_frame();
+    drawGameFrame();
+  }
+  function rewindStart() {
+    if (!ready || !currentRom || state !== "game" || rewinding) return false;
+    if (!ring.length) { say("Nothing to rewind yet."); return false; }
+    rewinding = true;
+    rwSi = ring.length - 1;
+    rwNi = ring[rwSi].frames.length - 1;
+    rwNextAt = performance.now();
+    rewindShow();
+    return true;
+  }
+  function rewindStepBack() {
+    if (rwNi > 0) rwNi--;
+    else if (rwSi > 0) { rwSi--; rwNi = ring[rwSi].frames.length - 1; }
+    else return;
+    rewindShow();
+  }
+  function rewindStop() {
+    if (!rewinding) return false;
+    rewinding = false;
+    var b = ringBytesAt(rwSi, rwNi);
+    applyState(b);
+    // Truncate the ring at the resume point: the "future" snapshots
+    // belong to a timeline the player just left; new play branches
+    // from here and must never mix with them.
+    var seg = ring[rwSi];
+    var keptBytes = seg.key.length;
+    for (var i = 0; i < rwNi; i++) keptBytes += seg.deltas[i].length;
+    ringBytes -= (seg.bytes - keptBytes);
+    seg.deltas.length = rwNi;
+    seg.frames.length = rwNi + 1;
+    seg.bytes = keptBytes;
+    ring.length = rwSi + 1;
+    ringSnaps = 0;
+    ring.forEach(function (s) { ringSnaps += s.frames.length; });
+    rwLastBytes = b;
+    rwLastFrame = seg.frames[rwNi];
+    lastT = 0; acc = 0;
+    drawGameFrame();
+    return true;
+  }
+
+  // ---- screen filters ----
+  var FILTERS = ["smoothed", "sharp", "crt"];
+  var filter = (function () {
+    var f = lsGet("gamecast.filter");
+    return FILTERS.indexOf(f) >= 0 ? f : "smoothed";
+  })();
+  function applyFilter() {
+    if (!screen) return;
+    screen.style.imageRendering = filter === "sharp" ? "pixelated" : "auto";
+    screen.style.filter = filter === "crt" ? "saturate(1.18) contrast(1.06)" : "";
+    crt.style.display = filter === "crt" && screenVisible && screenRect ? "block" : "none";
+  }
+  function setFilter(name) {
+    if (FILTERS.indexOf(name) < 0) return false;
+    filter = name;
+    lsSet("gamecast.filter", name);
+    applyFilter();
+    say(name === "smoothed" ? "Screen filter: Smoothed."
+      : name === "sharp" ? "Screen filter: Sharp pixels."
+      : "Screen filter: Soft CRT.");
+    return true;
+  }
+
+  // ---- ROM loading ----
+  function loadBytes(data, key) {
+    if (currentRom) persistSram();
+    var ptr = api.gc_alloc(data.length);
+    M.HEAPU8.set(data, ptr);
+    var ok = api.gc_load_rom(ptr, data.length);
+    api.gc_free(ptr);
+    if (!ok) return false;
+    var tptr = api.gc_alloc(32);
+    api.gc_game_title(tptr);
+    var title = readAscii(tptr, 32);
+    api.gc_game_code(tptr);
+    var code = readAscii(tptr, 8);
+    api.gc_free(tptr);
+    if (!title) return false;
+    gameTitle = title;
+    currentCode = code || "";
+    currentRom = key || ("file:" + (code || title));
+    framesTotal = 0; statFrames = 0; statCoreMs = 0;
+    pendingSram = null;
+    ringClear();
+    restoreSram();
+    sramRestorePending = true; // retried in the loop once SRAM exists
+    refreshSlotCache();
+    log("ROM loaded:", currentRom, "title:", gameTitle, "code:", currentCode);
+    return true;
+  }
+  function loadBundled(name) {
+    var file = ROMS[name];
+    if (!file) return Promise.resolve(false);
+    return fetch(file).then(function (r) {
+      if (!r.ok) throw new Error("fetch " + file + " -> " + r.status);
+      return r.arrayBuffer();
+    }).then(function (buf) {
+      return loadBytes(new Uint8Array(buf), name);
+    }).catch(function (e) { log("loadBundled error", e); return false; });
+  }
+
+  // ---- screen drawing: standby / sweep / error / game ----
+  function drawStandby() {
+    if (!sctx) return;
+    var w = screen.width, h = screen.height;
+    sctx.fillStyle = "#000";
+    sctx.fillRect(0, 0, w, h);
+    if (emblem.complete && emblem.naturalWidth) {
+      var s = Math.min(w, h) * 0.92;
+      sctx.save();
+      sctx.globalAlpha = 0.95;
+      sctx.drawImage(emblem, (w - s) / 2, (h - s) / 2, s, s);
+      sctx.restore();
+    }
+  }
+  function drawError() {
+    if (!sctx) return;
+    var w = screen.width, h = screen.height;
+    sctx.fillStyle = "#000";
+    sctx.fillRect(0, 0, w, h);
+    sctx.fillStyle = "#f2f2f2";
+    sctx.textAlign = "center";
+    sctx.textBaseline = "middle";
+    var fs = Math.max(13, Math.round(h * 0.085));
+    sctx.font = "bold " + fs + "px system-ui, sans-serif";
+    var words = message.split(" ");
+    var lines = [], line = "";
+    for (var i = 0; i < words.length; i++) {
+      var t = line ? line + " " + words[i] : words[i];
+      if (sctx.measureText(t).width > w * 0.86 && line) { lines.push(line); line = words[i]; }
+      else line = t;
+    }
+    if (line) lines.push(line);
+    var lh = fs * 1.35;
+    for (var j = 0; j < lines.length; j++)
+      sctx.fillText(lines[j], w / 2, h / 2 + (j - (lines.length - 1) / 2) * lh);
+  }
+  function drawSweep(now) {
+    if (!sctx) return;
+    var w = screen.width, h = screen.height;
+    var p = Math.min(1, (now - sweepT0) / SWEEP_MS);
+    sctx.fillStyle = "#000";
+    sctx.fillRect(0, 0, w, h);
+    if (emblem.complete && emblem.naturalWidth) {
+      var ease = 1 - Math.pow(1 - Math.min(1, p / 0.62), 3);
+      var s = Math.min(w, h) * (0.80 + 0.14 * ease);
+      sctx.save();
+      sctx.globalAlpha = ease;
+      sctx.drawImage(emblem, (w - s) / 2, (h - s) / 2 - h * 0.03, s, s);
+      sctx.restore();
+      if (p > 0.28 && p < 0.88) {
+        var sp = (p - 0.28) / 0.60;
+        var bx = (w / 2 - s / 2) + sp * s * 1.3 - s * 0.15;
+        var grad = sctx.createLinearGradient(bx - s * 0.16, 0, bx + s * 0.16, 0);
+        grad.addColorStop(0, "rgba(255,255,255,0)");
+        grad.addColorStop(0.5, "rgba(210,255,225,0.30)");
+        grad.addColorStop(1, "rgba(255,255,255,0)");
+        sctx.save();
+        sctx.beginPath();
+        sctx.rect(w / 2 - s / 2, h / 2 - s / 2 - h * 0.03, s, s);
+        sctx.clip();
+        sctx.fillStyle = grad;
+        sctx.fillRect(bx - s * 0.2, 0, s * 0.4, h);
+        sctx.restore();
+      }
+    }
+    if (p > 0.5) {
+      sctx.save();
+      sctx.globalAlpha = Math.min(1, (p - 0.5) / 0.4);
+      sctx.fillStyle = "#d9f5e3";
+      sctx.textAlign = "center";
+      sctx.textBaseline = "middle";
+      var fs = Math.max(12, Math.round(h * 0.075));
+      sctx.font = "bold " + fs + "px system-ui, sans-serif";
+      sctx.fillText("G A M E C A S T", w / 2, h * 0.90);
+      sctx.restore();
+    }
+    if (p >= 1) finishBoot();
+  }
+  function redrawStatic() {
+    if (!sctx || !screenRect) return;
+    if (state === "idle") drawStandby();
+    else if (state === "error") drawError();
+    else if (state === "game") drawGameFrame();
+  }
+  function drawGameFrame() {
+    if (!sctx || !currentRom) return;
+    var p = api.gc_frame_rgba();
+    img.data.set(M.HEAPU8.subarray(p, p + W * H * 4));
+    offCtx.putImageData(img, 0, 0);
+    sctx.imageSmoothingEnabled = filter !== "sharp";
+    sctx.drawImage(off, 0, 0, screen.width, screen.height);
+  }
+
+  // ---- boot sequence ----
+  function startBoot(loadFn) {
+    pendingLoad = loadFn;
+    state = "boot";
+    message = "";
+    sweepT0 = performance.now();
+  }
+  function finishBoot() {
+    if (state !== "boot" || !pendingLoad) return;
+    var fn = pendingLoad;
+    pendingLoad = null;
+    fn().then(function (ok) {
+      if (ok) {
+        state = "game";
+      } else {
+        state = "error";
+        message = UNSUPPORTED;
+        drawError();
+      }
+    });
+  }
+  function skipBoot() {
+    if (state === "boot") finishBoot();
+  }
+
+  // ---- frame loop ----
+  var acc = 0, lastT = 0;
+  var paused = false; // set while the SRAM-keep choice is on screen
+  function loop(t) {
+    requestAnimationFrame(loop);
+    if (!ready) return;
+    if (state === "boot") { drawSweep(t); return; }
+    if (state !== "game" || !currentRom) return;
+    if (sramRestorePending) {
+      if (!lsGet(sramKey())) sramRestorePending = false;
+      else if (readSramBytes().length) { restoreSram(); sramRestorePending = false; }
+    }
+    if (paused) { lastT = 0; return; }
+    if (rewinding) {
+      var now = performance.now();
+      if (now >= rwNextAt) {
+        rewindStepBack();
+        rwNextAt = now + 66; // ~15 snapshots/s back (~1.5x reverse)
+      }
+      return;
+    }
+    if (!lastT) lastT = t;
+    var elapsed = t - lastT;
+    lastT = t;
+    acc += elapsed * 60 / 1000 * speed;
+    var n = Math.floor(acc);
+    if (n > 8 * speed) n = 8 * speed;
+    acc -= Math.floor(acc) > n ? n : Math.floor(acc);
+    if (n <= 0) return;
+    api.gc_set_keys(touchMask | kbMask);
+    var t0 = performance.now();
+    for (var i = 0; i < n; i++) api.gc_run_frame();
+    var dt = performance.now() - t0;
+    framesTotal += n; statFrames += n; statCoreMs += dt;
+    if (t - statLastT >= 1000) {
+      var secs = (t - statLastT) / 1000;
+      statFps = Math.round(statFrames / secs);
+      statCoreMsAvg = statFrames ? +(statCoreMs / statFrames).toFixed(3) : 0;
+      statFrames = 0; statCoreMs = 0; statLastT = t;
+    }
+    drawGameFrame();
+    // Rewind snapshot: at most one per tick, spacing recorded honestly
+    // from the core frame counter.
+    var cf = api.gc_frame_counter();
+    if (rwLastFrame < 0 || cf - rwLastFrame >= RW_EVERY) {
+      var snap = captureState();
+      if (snap) ringPush(snap, cf);
+    }
+  }
+
+  // ---- keyboard ----
+  var KB = {
+    ArrowRight: KEY.RIGHT, ArrowLeft: KEY.LEFT, ArrowUp: KEY.UP, ArrowDown: KEY.DOWN,
+    KeyZ: KEY.B, KeyX: KEY.A, Enter: KEY.START, ShiftRight: KEY.SELECT, ShiftLeft: KEY.SELECT,
+    KeyA: KEY.L, KeyS: KEY.R
+  };
+  window.addEventListener("keydown", function (e) {
+    if (e.code === "Backspace") {
+      e.preventDefault();
+      if (!e.repeat) rewindStart();
+      return;
+    }
+    if (state === "boot") { skipBoot(); return; }
+    var bit = KB[e.code];
+    if (bit) { kbMask |= bit; e.preventDefault(); }
+  });
+  window.addEventListener("keyup", function (e) {
+    if (e.code === "Backspace") {
+      e.preventDefault();
+      rewindStop();
+      return;
+    }
+    var bit = KB[e.code];
+    if (bit) { kbMask &= ~bit; e.preventDefault(); }
+  });
+
+  setInterval(persistSram, 5000);
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) persistSram();
+  });
+
+  // ---- screen rect sync with the Godot shell ----
+  function applyScreen() {
+    if (!screen) return;
+    if (!screenRect) { screen.style.display = "none"; crt.style.display = "none"; return; }
+    var x = screenRect[0] * window.innerWidth;
+    var y = screenRect[1] * window.innerHeight;
+    var w = screenRect[2] * window.innerWidth;
+    var h = screenRect[3] * window.innerHeight;
+    screen.style.left = x + "px";
+    screen.style.top = y + "px";
+    screen.style.width = w + "px";
+    screen.style.height = h + "px";
+    crt.style.left = x + "px";
+    crt.style.top = y + "px";
+    crt.style.width = w + "px";
+    crt.style.height = h + "px";
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var bw = Math.max(2, Math.round(w * dpr));
+    var bh = Math.max(2, Math.round(h * dpr));
+    if (screen.width !== bw || screen.height !== bh) {
+      screen.width = bw;
+      screen.height = bh;
+    }
+    screen.style.display = screenVisible ? "block" : "none";
+    applyFilter();
+    redrawStatic();
+  }
+  window.addEventListener("resize", applyScreen);
+  window.addEventListener("orientationchange", function () {
+    setTimeout(applyScreen, 60);
+  });
+
+  // ---- load-your-own file picker ----
+  // The core itself accepts almost any bytes as a "ROM", so a loaded
+  // file is first checked against the GBA cartridge header: the fixed
+  // byte at 0xB2 (0x96) and the header complement check at 0xBD over
+  // bytes 0xA0..0xBC. Both bundled cartridges pass; files that are not
+  // GBA cartridges fail and get the plain refusal on the screen.
+  function isValidGba(data) {
+    if (!data || data.length < 0xC0) return false;
+    if (data[0xB2] !== 0x96) return false;
+    var s = 0;
+    for (var i = 0xA0; i < 0xBD; i++) s += data[i];
+    return data[0xBD] === ((-0x19 - s) & 0xFF);
+  }
+  var fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.id = "gc-file-input";
+  fileInput.accept = ".gba";
+  fileInput.style.display = "none";
+  document.body.appendChild(fileInput);
+  fileInput.addEventListener("change", function () {
+    var f = fileInput.files && fileInput.files[0];
+    fileInput.value = "";
+    if (!f) return;
+    f.arrayBuffer().then(function (buf) {
+      var data = new Uint8Array(buf);
+      if (!isValidGba(data)) {
+        state = "error";
+        message = UNSUPPORTED;
+        drawError();
+        return;
+      }
+      // Load once now so a core-level refusal also says so at once;
+      // the boot sweep then re-loads the same bytes for a clean reset.
+      if (loadBytes(data, null)) {
+        var key = currentRom;
+        startBoot(function () { return Promise.resolve(loadBytes(data, key)); });
+      } else {
+        state = "error";
+        message = UNSUPPORTED;
+        drawError();
+      }
+    }).catch(function (e) {
+      log("file read error", e);
+      state = "error";
+      message = UNSUPPORTED;
+      drawError();
+    });
+  });
+
+  // ---- export / import ----
+  // One JSON file per game:
+  // { magic, version, gameCode, romKey, gameTitle, exportedAt,
+  //   sram: base64|null, sramTs,
+  //   slots: { quick|1..4: { v, savedAt, frame, sramTs, sramHash,
+  //                          data: base64, sram: base64|null } },
+  //   settings: { tint, filter } }
+  // A slot's sram is that point's own game save (older exports may
+  // not carry it; import treats it as optional).
+  function buildExport(romKey) {
+    var jobs = SLOT_NAMES.map(function (slot) {
+      return idbGetState(romKey, slot).then(function (rec) { return [slot, rec]; });
+    });
+    return Promise.all(jobs).then(function (pairs) {
+      var slots = {};
+      pairs.forEach(function (p) {
+        var rec = p[1];
+        if (!rec) return;
+        slots[p[0]] = {
+          v: rec.v, savedAt: rec.savedAt, frame: rec.frame,
+          sramTs: rec.sramTs, sramHash: rec.sramHash,
+          data: bytesToB64(rec.data),
+          sram: rec.sram ? bytesToB64(rec.sram) : null
+        };
+      });
+      var obj = {
+        magic: EXPORT_MAGIC,
+        version: EXPORT_VERSION,
+        gameCode: romKey === currentRom ? currentCode : null,
+        romKey: romKey,
+        gameTitle: romKey === currentRom ? gameTitle : "",
+        exportedAt: Date.now(),
+        sram: lsGet("gamecast.sram." + romKey),
+        sramTs: parseInt(lsGet("gamecast.sramts." + romKey) || "0", 10) || 0,
+        slots: slots,
+        settings: {
+          tint: window.GCStoreGet("gamecast.tint") || "clear",
+          filter: filter
+        }
+      };
+      return obj;
+    });
+  }
+  function exportGame() {
+    if (!currentRom) { say("Load a game first, then export its data."); return Promise.resolve(null); }
+    persistSram();
+    return buildExport(currentRom).then(function (obj) {
+      // Fill the game code from a live read if it is still missing.
+      if (!obj.gameCode) obj.gameCode = currentCode;
+      var str = JSON.stringify(obj);
+      window.__gcLastExport = str;
+      try {
+        var blob = new Blob([str], { type: "application/json" });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement("a");
+        a.href = url;
+        a.download = "gamecast-" + currentRom.replace(/[^a-z0-9-]/gi, "_") + ".gamecast.json";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+      } catch (e) { log("export download failed", e); }
+      say("Game data exported. Keep the file safe; it is your backup.");
+      return obj;
+    });
+  }
+  function importFromObject(obj) {
+    // Validate EVERYTHING before touching storage.
+    if (!obj || typeof obj !== "object") return { ok: false, why: "notjson" };
+    if (obj.magic !== EXPORT_MAGIC) return { ok: false, why: "magic" };
+    if (obj.version !== EXPORT_VERSION) return { ok: false, why: "version" };
+    if (typeof obj.gameCode !== "string" || !obj.gameCode) return { ok: false, why: "nogame" };
+    var target = null;
+    if (obj.romKey && ROMS[obj.romKey]) target = obj.romKey;
+    else if (currentRom && obj.gameCode === currentCode) target = currentRom;
+    if (!target) return { ok: false, why: "wronggame" };
+    var slotRecs = [];
+    var slots = obj.slots || {};
+    for (var k in slots) {
+      if (SLOT_NAMES.indexOf(k) < 0) continue;
+      var s = slots[k];
+      if (!s || typeof s.data !== "string") return { ok: false, why: "badslot" };
+      var data;
+      try { data = b64ToBytes(s.data); } catch (e) { return { ok: false, why: "badslot" }; }
+      if (!data.length) return { ok: false, why: "badslot" };
+      var slotSram = null;
+      if (s.sram) {
+        try { slotSram = b64ToBytes(s.sram); } catch (e) { return { ok: false, why: "badslot" }; }
+        if (!slotSram.length) slotSram = null;
+      }
+      slotRecs.push([k, {
+        v: STATE_VERSION, gameCode: obj.gameCode, romKey: target, slot: k,
+        savedAt: s.savedAt || 0, frame: s.frame || 0,
+        sramTs: s.sramTs || 0, sramHash: s.sramHash || "",
+        sram: slotSram,
+        data: data
+      }]);
+    }
+    var sramBytes = null;
+    if (obj.sram) {
+      try { sramBytes = b64ToBytes(obj.sram); } catch (e) { return { ok: false, why: "badsram" }; }
+    }
+    // Validation passed; now write.
+    var jobs = slotRecs.map(function (p) { return idbPutState(target, p[0], p[1]); });
+    return Promise.all(jobs).then(function () {
+      if (sramBytes) {
+        lsSet("gamecast.sram." + target, bytesToB64(sramBytes));
+        lsSet("gamecast.sramhash." + target, fnvHash(sramBytes));
+        lsSet("gamecast.sramts." + target, String(obj.sramTs || Date.now()));
+        if (target === currentRom && state === "game") {
+          restoreSramBytes(sramBytes);
+          // If the savedata is not allocated yet the direct restore
+          // cannot land; the loop's pending retry applies it later.
+          sramRestorePending = true;
+        }
+      }
+      if (obj.settings) {
+        if (typeof obj.settings.tint === "string")
+          window.GCStoreSet("gamecast.tint", obj.settings.tint);
+        if (typeof obj.settings.filter === "string" &&
+            FILTERS.indexOf(obj.settings.filter) >= 0) {
+          filter = obj.settings.filter;
+          lsSet("gamecast.filter", filter);
+          applyFilter();
+        }
+      }
+      if (target === currentRom) refreshSlotCache();
+      say("Game data imported for " + (obj.gameTitle || target) + ".");
+      return { ok: true, target: target };
+    });
+  }
+  function importFromString(str) {
+    var obj;
+    try { obj = JSON.parse(str); } catch (e) {
+      say("That file is not a GameCast export.");
+      return Promise.resolve({ ok: false, why: "notjson" });
+    }
+    var pre = importFromObject(obj);
+    if (pre && typeof pre.then === "function") {
+      return pre.then(function (r) {
+        if (!r.ok) sayImportFail(r.why);
+        return r;
+      });
+    }
+    sayImportFail(pre.why);
+    return Promise.resolve(pre);
+  }
+  function sayImportFail(why) {
+    if (why === "wronggame") say("That file belongs to a different game.");
+    else if (why === "version") say("That export was made by a different GameCast version.");
+    else say("That file is not a GameCast export.");
+  }
+  var importInput = document.createElement("input");
+  importInput.type = "file";
+  importInput.id = "gc-import-input";
+  importInput.accept = ".json,.gcx,application/json";
+  importInput.style.display = "none";
+  document.body.appendChild(importInput);
+  importInput.addEventListener("change", function () {
+    var f = importInput.files && importInput.files[0];
+    importInput.value = "";
+    if (!f) return;
+    f.text().then(function (str) { return importFromString(str); })
+      .catch(function (e) {
+        log("import read error", e);
+        say("That file could not be read.");
+      });
+  });
+
+  // ---- public API for the Godot handheld (and for tests) ----
+  window.GCStats = function () {
+    return JSON.stringify({
+      fps: statFps, coreMs: statCoreMsAvg, frames: framesTotal,
+      coreFrame: ready && currentRom ? api.gc_frame_counter() : 0,
+      gameTitle: gameTitle, rom: currentRom || "", gameCode: currentCode,
+      speed: speed, ready: ready,
+      state: state, message: message,
+      msg: msg, msgSeq: msgSeq,
+      paused: paused,
+      filter: filter,
+      rewind: rewindInfo(),
+      sramChoice: !!pendingSram,
+      slots: slotCache.romKey === currentRom ? slotCache.slots : {}
+    });
+  };
+  window.GCKeys = function (mask) {
+    touchMask = mask | 0;
+    if (state === "boot" && touchMask !== 0) skipBoot();
+  };
+  window.GCSetSpeed = function (n) {
+    if (n === 1 || n === 2 || n === 4) { speed = n; log("speed", n + "x"); }
+  };
+  window.GCBootRom = function (name) {
+    if (!ready || !ROMS[name]) return false;
+    startBoot(function () { return loadBundled(name); });
+    return true;
+  };
+  window.GCBootFile = function () {
+    fileInput.click();
+    return true;
+  };
+  window.GCSkipBoot = function () { skipBoot(); };
+  window.GCSetScreenRect = function (fx, fy, fw, fh) {
+    screenRect = [fx, fy, fw, fh];
+    window.__gcScreenRect = screenRect;
+    applyScreen();
+  };
+  window.GCSetScreenVisible = function (v) {
+    screenVisible = !!v;
+    applyScreen();
+  };
+  window.GCRegisterLayout = function (json) {
+    try {
+      var raw = JSON.parse(json);
+      var out = {};
+      for (var k in raw) {
+        var v = raw[k];
+        if (typeof v === "string") { // "(x, y)" Vector2 string form
+          var m = v.match(/\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)/);
+          if (m) out[k] = { x: parseFloat(m[1]), y: parseFloat(m[2]) };
+        } else if (v && typeof v.x === "number") {
+          out[k] = { x: v.x, y: v.y };
+        }
+      }
+      window.__gcLayout = out;
+    } catch (e) { /* ignore */ }
+  };
+  // Save-anywhere: fire-and-forget for the bridge; results arrive as
+  // player messages in GCStats (msg/msgSeq). The legacy names drive
+  // the quicksave slot.
+  window.GCSaveState = function () { saveSlotInternal("quick"); return true; };
+  window.GCLoadState = function () { loadSlotInternal("quick"); return true; };
+  window.GCSaveSlot = function (n) { saveSlotInternal(n); return true; };
+  window.GCLoadSlot = function (n) { loadSlotInternal(n); return true; };
+  window.GCSlotInfo = function () {
+    return JSON.stringify(slotCache.romKey === currentRom ? slotCache.slots : {});
+  };
+  window.GCResolveSramChoice = function (keepCurrent) {
+    resolveSramChoice(!!keepCurrent);
+    return true;
+  };
+  window.GCPause = function (v) { paused = !!v; return true; };
+  window.GCRewindStart = function () { return rewindStart(); };
+  window.GCRewindStop = function () { return rewindStop(); };
+  window.GCSetFilter = function (name) { return setFilter(name); };
+  window.GCExportGame = function () { exportGame(); return true; };
+  window.GCImportGame = function () { importInput.click(); return true; };
+
+  // Test hooks: promise-based internals for scripted verification.
+  window.__gc = {
+    saveSlot: saveSlotInternal,
+    loadSlot: loadSlotInternal,
+    resolveSram: resolveSramChoice,
+    captureState: captureState,
+    sramBytes: readSramBytes,
+    sramRestore: restoreSramBytes,
+    persistSram: persistSram,
+    slotRecord: idbGetState,
+    rewindStart: rewindStart,
+    rewindStop: rewindStop,
+    rewindInfo: rewindInfo,
+    setRewindCap: function (bytes) { RW_CAP = bytes; },
+    setFilter: setFilter,
+    setPaused: function (v) { paused = !!v; },
+    isPaused: function () { return paused; },
+    exportGame: exportGame,
+    importString: importFromString,
+    refreshSlots: refreshSlotCache,
+    hash: fnvHash,
+    state: function () { return state; },
+    currentRom: function () { return currentRom; },
+    currentCode: function () { return currentCode; }
+  };
+
+  // ---- boot the core (the machine itself starts at the shelf) ----
+  if (typeof GCCore === "undefined") {
+    log("GCCore factory missing: gc-core.js did not load");
+    return;
+  }
+  GCCore({ print: function () {}, printErr: function () { log.apply(null, arguments); } })
+    .then(function (mod) {
+      M = mod;
+      cwrapAll();
+      ready = true;
+      requestAnimationFrame(loop);
+      applyScreen();
+      applyFilter();
+      log("core ready; machine at shelf");
+    })
+    .catch(function (e) { log("core init failed", e); });
+})();
