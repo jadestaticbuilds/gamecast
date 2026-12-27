@@ -86,8 +86,16 @@
   // works on the live site and in local verification.
   var NATIVE_CARTS = [
     { key: "pocket-posse-native", title: "POCKET POSSE",
-      url: "https://jadestaticbuilds.github.io/pocket-posse-2d/" }
+      url: "https://jadestaticbuilds.github.io/pocket-posse-2d/",
+      saveNote: "self" },
+    { key: "driven-native", title: "DRIVEN",
+      url: "https://jadestaticbuilds.github.io/driven/",
+      saveNote: "none" }
   ];
+  // saveNote says, truthfully, what saving means for that game:
+  // "self" — the game keeps its own saves in its own storage;
+  // "none" — the game has no save at all (Driven Stage 0), so the
+  // machine must never tell the player it saves itself.
   function nativeCart(key) {
     for (var i = 0; i < NATIVE_CARTS.length; i++)
       if (NATIVE_CARTS[i].key === key) return NATIVE_CARTS[i];
@@ -875,13 +883,15 @@
 
   // ---- native games: input feeding, load, unload ----
   // The deck speaks GBA key bits; a native game speaks keyboard.
-  // The map is the game's own controls (Pocket Posse: arrows/WASD
-  // walk, Z talk/confirm, X menu): D-pad = arrows, A = Z, B = X,
-  // Start = Enter. Select, L and R have no keyboard meaning in the
-  // game and stay unmapped. Events carry the physical `code` the
-  // game's InputMap binds (physical_keycode), plus the matching
-  // `key`, and are dispatched on the game's canvas so they travel
-  // the same path a real key press takes inside that page.
+  // The map is the games' own controls — both native cartridges
+  // bind the same keys (Pocket Posse: arrows/WASD walk, Z
+  // talk/confirm, X menu; Driven: arrows/WASD drive, Z handbrake /
+  // get in, X get out / run, Enter pause): D-pad = arrows, A = Z,
+  // B = X, Start = Enter. Select, L and R have no keyboard meaning
+  // in these games and stay unmapped. Events carry the physical
+  // `code` the game's InputMap binds (physical_keycode), plus the
+  // matching `key`, and are dispatched on the game's canvas so they
+  // travel the same path a real key press takes inside that page.
   var NATIVE_KEYS = {};
   NATIVE_KEYS[KEY.RIGHT] = ["ArrowRight", "ArrowRight"];
   NATIVE_KEYS[KEY.LEFT] = ["ArrowLeft", "ArrowLeft"];
@@ -919,6 +929,44 @@
   function nativeReleaseAll() {
     if (nativeFedMask) nativeFeedMask(0);
     nativeFedMask = 0;
+  }
+  // ---- analog stick feed (for games that take a steering vector) ----
+  // The shell's joystick computes a continuous vector, not just the
+  // 8-way mask: window.GCSetAnalog(x, y) carries it here in screen
+  // coordinates (+x right, +y DOWN, (0,0) inside the dead zone,
+  // length 1 at the rim). Driven is the game built for it: its input
+  // layer reads a steering vector via G.set_analog(v, active) with
+  // x = steer (-1 left .. +1 right) and y = throttle(+) / brake(-),
+  // so delivery converts y (throttle is up on the stick, which is
+  // negative screen y) and marks the feed active while the stick is
+  // deflected — while active, Driven's own design gives the vector
+  // priority over its keyboard path, so the feed must go quiet at
+  // center or the deck's arrow keys would stop driving.
+  //
+  // DELIVERY BOUNDARY (honest): the last hop is a receiver the GAME
+  // must register on its own window — a JavaScriptBridge callback
+  // the game publishes as window.GCSetAnalog(x, y, active), which
+  // forwards to G.set_analog. Driven Stage 0's shipped build
+  // registers NO JavaScriptBridge surface at all (verified in its
+  // source), so today this feed reaches the game's window and finds
+  // no receiver: the cartridge plays on the digital key path above.
+  // The moment a Driven build registers that receiver, this same
+  // feed drives it with no GameCast change. __gc.analogState()
+  // reports whether a receiver is present, and verification
+  // installs a recorder at exactly this boundary to prove what
+  // GameCast delivers (see DRIVEN-CART-REPORT.md).
+  var analogVec = { x: 0, y: 0 };   // latest shell vector, screen coords
+  var analogDelivered = 0;          // successful deliveries to a receiver
+  function deliverAnalog() {
+    if (!nativeEntry || nativeEntry.key !== "driven-native") return;
+    var win = null;
+    try { win = frame.contentWindow; } catch (e) { /* not ready */ }
+    if (!win || typeof win.GCSetAnalog !== "function") return;
+    var mag = Math.sqrt(analogVec.x * analogVec.x + analogVec.y * analogVec.y);
+    try {
+      win.GCSetAnalog(analogVec.x, -analogVec.y, mag > 0.001);
+      analogDelivered++;
+    } catch (e) { /* a receiver that throws is the game's side */ }
   }
   // Glass taps. The native game's title and menu screens are built
   // for mouse presses, and its project turns touch-to-mouse
@@ -965,7 +1013,7 @@
   // over to its game page), so the translator is (re)armed on every
   // frame load; the guard makes repeats no-ops. A frame load is also
   // a layout-settle moment (see settleScreen above).
-  frame.addEventListener("load", function () { armGlassTaps(); settleScreen(); });
+  frame.addEventListener("load", function () { armGlassTaps(); settleScreen(); deliverAnalog(); });
   // Begin loading a native game's page (called when the cartridge is
   // tapped, so the page loads while the boot sweep plays). Resolves
   // true when the frame document has loaded; false on timeout, with
@@ -1014,13 +1062,19 @@
     refreshSlotCache();
     gameTitle = entry.title;
     return (nativeLoadPromise || beginNativeLoad(entry)).then(function (ok) {
-      if (ok) say("Native game loaded. This game saves itself.");
+      if (ok) {
+        say(entry.saveNote === "none"
+          ? "Native game loaded. This game has no saves."
+          : "Native game loaded. This game saves itself.");
+      }
       return ok;
     });
   }
   function stopNative() {
     if (!nativeEntry) return;
     nativeReleaseAll();
+    analogVec = { x: 0, y: 0 };
+    deliverAnalog(); // a final centered, inactive value if a receiver exists
     nativeEntry = null;
     nativeLoadPromise = null;
     frame.onload = null;
@@ -1434,7 +1488,9 @@
   }
   function exportGame() {
     if (state === "native") {
-      say("Game data export works with cartridge games. This game keeps its own saves.");
+      say(nativeEntry && nativeEntry.saveNote === "none"
+        ? "Game data export works with cartridge games. This game has no saves to export."
+        : "Game data export works with cartridge games. This game keeps its own saves.");
       return Promise.resolve(null);
     }
     if (!currentRom) { say("Load a game first, then export its data."); return Promise.resolve(null); }
@@ -1682,6 +1738,7 @@
       native: state === "native",
       nativeKey: nativeEntry ? nativeEntry.key : "",
       nativeTitle: nativeEntry ? nativeEntry.title : "",
+      nativeSaveNote: nativeEntry ? (nativeEntry.saveNote || "self") : "",
       nativeManifest: NATIVE_CARTS.map(function (c) { return c.key; }),
       msg: msg, msgSeq: msgSeq,
       paused: paused,
@@ -1698,6 +1755,16 @@
     if (state === "boot" && touchMask !== 0) skipBoot();
     // While a native game runs, the deck IS its keyboard.
     if (state === "native" && nativeEntry) nativeFeedMask(touchMask);
+  };
+  // The shell joystick's continuous vector (screen coords: +x
+  // right, +y down, (0,0) in the dead zone). Stored always; it is
+  // delivered into the native frame only while the Driven cartridge
+  // runs, and only if the game registered a receiver (see the
+  // analog feed section above for the honest boundary).
+  window.GCSetAnalog = function (x, y) {
+    analogVec = { x: +x || 0, y: +y || 0 };
+    deliverAnalog();
+    return true;
   };
   window.GCSetSpeed = function (n) {
     if (n === 1 || n === 2 || n === 4) { speed = n; log("speed", n + "x"); }
@@ -1747,6 +1814,9 @@
           if (m) out[k] = { x: parseFloat(m[1]), y: parseFloat(m[2]) };
         } else if (v && typeof v.x === "number") {
           out[k] = { x: v.x, y: v.y };
+          // Rect entries (shelf cart labels) carry their size too,
+          // so checks can prove the labels never overlap.
+          if (typeof v.w === "number") { out[k].w = v.w; out[k].h = v.h; }
         }
       }
       window.__gcLayout = out;
@@ -1808,6 +1878,20 @@
     refreshSlots: refreshSlotCache,
     bootNative: function (key) { return window.GCBootNative(key); },
     stopNative: stopNative,
+    setAnalog: function (x, y) { return window.GCSetAnalog(x, y); },
+    analogState: function () {
+      var receiver = false;
+      try {
+        receiver = !!frame.contentWindow &&
+          typeof frame.contentWindow.GCSetAnalog === "function";
+      } catch (e) { /* frame not ready */ }
+      return {
+        vec: { x: analogVec.x, y: analogVec.y },
+        delivered: analogDelivered,
+        receiverPresent: receiver,
+        forCart: nativeEntry ? nativeEntry.key : ""
+      };
+    },
     nativeInfo: function () {
       return {
         active: !!nativeEntry && state === "native",
