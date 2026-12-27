@@ -46,9 +46,25 @@
 // and file-ROM keys include it; rewind ring bytes are recomputed from
 // the kept segments; catch-up backlog is dropped, not drained.
 //
+// NATIVE SLOT (SPEC section 10): the shelf also carries native
+// cartridges — our own Godot-built games, starting with Pocket
+// Posse Stage 1. A native cartridge is a page, not a ROM: selecting
+// it loads the game's own page into an iframe fitted to the same
+// screen rect the cartridge canvas uses, after the boot sweep. The
+// shell's deck feeds the game synthetic keyboard events (D-pad =
+// arrows, A = Z, B = X, Start = Enter; the game binds physical key
+// codes). Save-anywhere, rewind, speed and filters are
+// cartridge-only and are disabled while a native game runs; the
+// native game keeps its own saves in its own storage, untouched.
+// Native cartridges are same-origin by design (input feeding and
+// the shared shelf presentation depend on it): the manifest names
+// each game's canonical URL and the glue resolves it against the
+// origin GameCast itself was served from.
+//
 // States: "idle" (shelf up, standby emblem on the screen), "boot"
-// (emblem sweep playing), "game" (a cartridge is running), "error"
-// (a cartridge was refused; message drawn on the screen).
+// (emblem sweep playing), "game" (a cartridge is running), "native"
+// (a native game is running in the frame), "error" (a cartridge was
+// refused; message drawn on the screen).
 (function () {
   "use strict";
 
@@ -61,6 +77,28 @@
   var BUNDLED_CODES = { "pocket-posse": "AGB-PPSE", "lone-star-legend": "AGB-LSLG" };
   var BUNDLED_SRAM = 32768; // both bundled games' savedata size
   function own(obj, k) { return Object.prototype.hasOwnProperty.call(obj, k); }
+
+  // ---- native cartridges (SPEC section 10) ----
+  // Adding a native game is a one-line entry here: a key, the title
+  // the machine shows, and the game's canonical page URL. The URL is
+  // resolved against GameCast's own origin at load time (native
+  // cartridges are same-origin by design), so the same manifest
+  // works on the live site and in local verification.
+  var NATIVE_CARTS = [
+    { key: "pocket-posse-native", title: "POCKET POSSE",
+      url: "https://jadestaticbuilds.github.io/pocket-posse-2d/" }
+  ];
+  function nativeCart(key) {
+    for (var i = 0; i < NATIVE_CARTS.length; i++)
+      if (NATIVE_CARTS[i].key === key) return NATIVE_CARTS[i];
+    return null;
+  }
+  function nativeUrl(entry) {
+    try {
+      var u = new URL(entry.url);
+      return location.origin + u.pathname + u.search + u.hash;
+    } catch (e) { return entry.url; }
+  }
   var UNSUPPORTED = "This cartridge isn't supported by GameCast";
   var SLOT_NAMES = ["quick", "1", "2", "3", "4"];
   var STATE_VERSION = 1;
@@ -108,6 +146,25 @@
     "border-radius:3px;background:repeating-linear-gradient(0deg," +
     "rgba(0,0,0,0.30) 0px, rgba(0,0,0,0.30) 1px, rgba(0,0,0,0) 1px, rgba(0,0,0,0) 3px);";
   if (screen && screen.parentNode) screen.parentNode.appendChild(crt);
+
+  // The native game's frame: an iframe the glue positions over the
+  // shell's screen window with exactly the rect the cartridge canvas
+  // uses (applyScreen). Play input reaches the game as keyboard
+  // events fed from the shell's deck (see the native input section
+  // below). The frame itself also takes pointer input: the game's
+  // own title and menu screens are pointer-driven by the game's
+  // design (verified — even trusted keyboard events cannot start it
+  // from its title), so its buttons stay tappable through the glass,
+  // exactly as they are on the game's own page. The deck lives
+  // outside the screen rect, so the two never compete for a press.
+  var frame = document.createElement("iframe");
+  frame.id = "gc-native";
+  frame.style.cssText = "position:fixed;z-index:5;pointer-events:auto;display:none;" +
+    "background:#000;border:0;border-radius:3px;";
+  frame.setAttribute("title", "GameCast native game");
+  if (screen && screen.parentNode) screen.parentNode.appendChild(frame);
+  var nativeEntry = null;    // manifest entry of the loaded native game
+  var bootFailMessage = "";  // one-shot failure text for finishBoot
 
   var emblem = new Image();
   emblem.src = "emblem.png";
@@ -737,7 +794,8 @@
     if (!screen) return;
     screen.style.imageRendering = filter === "sharp" ? "pixelated" : "auto";
     screen.style.filter = filter === "crt" ? "saturate(1.18) contrast(1.06)" : "";
-    crt.style.display = filter === "crt" && screenVisible && screenRect ? "block" : "none";
+    // Filters are cartridge-only: the overlay never covers a native game.
+    crt.style.display = filter === "crt" && screenVisible && screenRect && state !== "native" ? "block" : "none";
   }
   function setFilter(name) {
     if (FILTERS.indexOf(name) < 0) return false;
@@ -752,6 +810,7 @@
 
   // ---- ROM loading ----
   function loadBytes(data, key) {
+    stopNative(); // a cartridge takes the machine over from any native game
     if (currentRom) persistSram();
     var romHash = fnvHash(data) + "-" + data.length;
     var ptr = api.gc_alloc(data.length);
@@ -805,6 +864,164 @@
       if (gen != null && gen !== bootGen) { log("stale boot fetch discarded:", name); return false; }
       return loadBytes(new Uint8Array(buf), name);
     }).catch(function (e) { log("loadBundled error", e); return false; });
+  }
+
+  // ---- native games: input feeding, load, unload ----
+  // The deck speaks GBA key bits; a native game speaks keyboard.
+  // The map is the game's own controls (Pocket Posse: arrows/WASD
+  // walk, Z talk/confirm, X menu): D-pad = arrows, A = Z, B = X,
+  // Start = Enter. Select, L and R have no keyboard meaning in the
+  // game and stay unmapped. Events carry the physical `code` the
+  // game's InputMap binds (physical_keycode), plus the matching
+  // `key`, and are dispatched on the game's canvas so they travel
+  // the same path a real key press takes inside that page.
+  var NATIVE_KEYS = {};
+  NATIVE_KEYS[KEY.RIGHT] = ["ArrowRight", "ArrowRight"];
+  NATIVE_KEYS[KEY.LEFT] = ["ArrowLeft", "ArrowLeft"];
+  NATIVE_KEYS[KEY.UP] = ["ArrowUp", "ArrowUp"];
+  NATIVE_KEYS[KEY.DOWN] = ["ArrowDown", "ArrowDown"];
+  NATIVE_KEYS[KEY.A] = ["KeyZ", "z"];
+  NATIVE_KEYS[KEY.B] = ["KeyX", "x"];
+  NATIVE_KEYS[KEY.START] = ["Enter", "Enter"];
+  var nativeFedMask = 0; // deck bits currently held down in the game
+  function nativeKeyEvent(code, key, down) {
+    var doc = null;
+    try { doc = frame.contentDocument; } catch (e) { /* not ready */ }
+    if (!doc) return;
+    armGlassTaps();
+    var target = doc.getElementById("canvas") || doc.body || doc;
+    var ev;
+    try {
+      ev = new KeyboardEvent(down ? "keydown" : "keyup",
+        { code: code, key: key, bubbles: true, cancelable: true });
+    } catch (e) { return; }
+    target.dispatchEvent(ev);
+  }
+  function nativeFeedMask(mask) {
+    if (!nativeEntry) return;
+    var diff = mask ^ nativeFedMask;
+    for (var bit in NATIVE_KEYS) {
+      var b = +bit;
+      if (diff & b) {
+        var kd = NATIVE_KEYS[bit];
+        nativeKeyEvent(kd[0], kd[1], !!(mask & b));
+      }
+    }
+    nativeFedMask = mask;
+  }
+  function nativeReleaseAll() {
+    if (nativeFedMask) nativeFeedMask(0);
+    nativeFedMask = 0;
+  }
+  // Glass taps. The native game's title and menu screens are built
+  // for mouse presses, and its project turns touch-to-mouse
+  // emulation OFF — a finger tap on its own page does nothing to its
+  // buttons (verified against the shipped build). So GameCast arms
+  // a small translator inside the game's document (same origin):
+  // a tap (touch down/up within a few px) is re-fed to the game's
+  // canvas as the mousedown/mouseup pair those screens expect. It
+  // is the pointer counterpart of the keyboard feeding: page-level,
+  // the game itself untouched. Real mouse input is not translated —
+  // it reaches the game directly and needs no help.
+  function armGlassTaps() {
+    var doc = null, win = null;
+    try { doc = frame.contentDocument; win = frame.contentWindow; } catch (e) { return; }
+    if (!doc || !win || doc.__gcTapArmed) return;
+    doc.__gcTapArmed = true;
+    var downPt = null;
+    doc.addEventListener("touchstart", function (e) {
+      var t = e.changedTouches && e.changedTouches[0];
+      if (t) downPt = { x: t.clientX, y: t.clientY };
+    }, { passive: true });
+    doc.addEventListener("touchend", function (e) {
+      if (!downPt) return;
+      var t = e.changedTouches && e.changedTouches[0];
+      var p = downPt;
+      downPt = null;
+      if (!t) return;
+      if (Math.abs(t.clientX - p.x) > 24 || Math.abs(t.clientY - p.y) > 24) return;
+      var target = doc.getElementById("canvas") || doc.body || doc;
+      ["mousedown", "mouseup"].forEach(function (type) {
+        var ev;
+        try {
+          ev = new win.MouseEvent(type, {
+            clientX: p.x, clientY: p.y, button: 0,
+            buttons: type === "mousedown" ? 1 : 0,
+            bubbles: true, cancelable: true, view: win
+          });
+        } catch (err) { return; }
+        target.dispatchEvent(ev);
+      });
+    }, { passive: true });
+  }
+  // The game's page navigates once internally (its bootstrap hands
+  // over to its game page), so the translator is (re)armed on every
+  // frame load; the guard makes repeats no-ops.
+  frame.addEventListener("load", armGlassTaps);
+  // Begin loading a native game's page (called when the cartridge is
+  // tapped, so the page loads while the boot sweep plays). Resolves
+  // true when the frame document has loaded; false on timeout, with
+  // bootFailMessage set for the screen.
+  var nativeLoadPromise = null;
+  function beginNativeLoad(entry) {
+    nativeEntry = entry;
+    nativeReleaseAll();
+    var url = nativeUrl(entry);
+    nativeLoadPromise = new Promise(function (resolve) {
+      var settled = false;
+      var to = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        frame.onload = null;
+        bootFailMessage = "That game could not be loaded. Check your connection and try again.";
+        resolve(false);
+      }, 45000);
+      frame.onload = function () {
+        if (settled) return;
+        settled = true;
+        clearTimeout(to);
+        frame.onload = null;
+        log("native page loaded:", url);
+        resolve(true);
+      };
+      // Assign (or re-assign) src last: a fresh navigation every
+      // insertion, like a cartridge reset.
+      try { frame.src = url; } catch (e) {
+        clearTimeout(to);
+        bootFailMessage = "That game could not be loaded. Check your connection and try again.";
+        resolve(false);
+      }
+    });
+    return nativeLoadPromise;
+  }
+  function loadNative(entry) {
+    // Runs as the boot sweep's load step. The outgoing cartridge's
+    // game save is persisted before the machine changes hands, and
+    // the core's identity is cleared: while a native game runs,
+    // nothing in the machine may act on the old cartridge's data.
+    if (currentRom) persistSram();
+    currentRom = null; currentCode = ""; currentRomHash = "";
+    pendingSram = null; paused = false; sramRestorePending = false;
+    ringClear();
+    refreshSlotCache();
+    gameTitle = entry.title;
+    return (nativeLoadPromise || beginNativeLoad(entry)).then(function (ok) {
+      if (ok) say("Native game loaded. This game saves itself.");
+      return ok;
+    });
+  }
+  function stopNative() {
+    if (!nativeEntry) return;
+    nativeReleaseAll();
+    nativeEntry = null;
+    nativeLoadPromise = null;
+    frame.onload = null;
+    // Give keyboard focus back to the machine's page: while the
+    // frame held it, the cartridge keyboard map would go unheard.
+    try { frame.blur(); } catch (e) { /* no-op */ }
+    if (window.focus) window.focus();
+    try { frame.src = "about:blank"; } catch (e) { /* already gone */ }
+    applyScreen();
   }
 
   // ---- screen drawing: standby / sweep / error / game ----
@@ -887,6 +1104,7 @@
   }
   function redrawStatic() {
     if (!sctx || !screenRect) return;
+    if (state === "native") return; // the frame shows the picture, not the canvas
     if (state === "idle") drawStandby();
     else if (state === "error") drawError();
     else if (state === "game") drawGameFrame();
@@ -901,12 +1119,14 @@
   }
 
   // ---- boot sequence ----
-  function startBoot(loadFn) {
+  function startBoot(loadFn, kind) {
     var gen = ++bootGen;
-    pendingLoad = { fn: loadFn, gen: gen };
+    pendingLoad = { fn: loadFn, gen: gen, kind: kind || "game" };
     state = "boot";
     message = "";
+    bootFailMessage = "";
     sweepT0 = performance.now();
+    applyScreen();
     return gen;
   }
   function finishBoot() {
@@ -916,12 +1136,14 @@
     p.fn().then(function (ok) {
       if (p.gen !== bootGen) { log("stale boot result discarded"); return; }
       if (ok) {
-        state = "game";
+        state = p.kind === "native" ? "native" : "game";
       } else {
         state = "error";
-        message = UNSUPPORTED;
+        message = bootFailMessage || UNSUPPORTED;
+        bootFailMessage = "";
         drawError();
       }
+      applyScreen();
     });
   }
   function skipBoot() {
@@ -995,6 +1217,15 @@
     KeyA: KEY.L, KeyS: KEY.R
   };
   window.addEventListener("keydown", function (e) {
+    if (state === "native" && nativeEntry && screenVisible) {
+      // Native game running and on screen: the physical keyboard is
+      // the game's keyboard — forward the press as-is (the game maps
+      // the codes it knows) and keep the page itself out of the way.
+      nativeKeyEvent(e.code, e.key, true);
+      if (e.code.indexOf("Arrow") === 0 || e.code === "Space" || e.code === "Backspace")
+        e.preventDefault();
+      return;
+    }
     if (e.code === "Backspace") {
       e.preventDefault();
       if (!e.repeat && !paused && !pendingSram) rewindStart();
@@ -1005,6 +1236,12 @@
     if (bit) { kbMask |= bit; e.preventDefault(); }
   });
   window.addEventListener("keyup", function (e) {
+    if (state === "native" && nativeEntry && screenVisible) {
+      nativeKeyEvent(e.code, e.key, false);
+      if (e.code.indexOf("Arrow") === 0 || e.code === "Space" || e.code === "Backspace")
+        e.preventDefault();
+      return;
+    }
     if (e.code === "Backspace") {
       e.preventDefault();
       rewindStop();
@@ -1023,7 +1260,11 @@
   // ---- screen rect sync with the Godot shell ----
   function applyScreen() {
     if (!screen) return;
-    if (!screenRect) { screen.style.display = "none"; crt.style.display = "none"; return; }
+    if (!screenRect) {
+      screen.style.display = "none"; crt.style.display = "none";
+      frame.style.display = "none";
+      return;
+    }
     var x = screenRect[0] * window.innerWidth;
     var y = screenRect[1] * window.innerHeight;
     var w = screenRect[2] * window.innerWidth;
@@ -1036,6 +1277,14 @@
     crt.style.top = y + "px";
     crt.style.width = w + "px";
     crt.style.height = h + "px";
+    // The native frame takes the cartridge canvas's exact place:
+    // same rect, same visibility rule (the shelf and the menu hide
+    // it through GCSetScreenVisible, like the canvas).
+    frame.style.left = x + "px";
+    frame.style.top = y + "px";
+    frame.style.width = w + "px";
+    frame.style.height = h + "px";
+    frame.style.display = (nativeEntry && state === "native" && screenVisible) ? "block" : "none";
     var dpr = Math.min(window.devicePixelRatio || 1, 2);
     var bw = Math.max(2, Math.round(w * dpr));
     var bh = Math.max(2, Math.round(h * dpr));
@@ -1043,7 +1292,7 @@
       screen.width = bw;
       screen.height = bh;
     }
-    screen.style.display = screenVisible ? "block" : "none";
+    screen.style.display = state === "native" ? "none" : (screenVisible ? "block" : "none");
     applyFilter();
     redrawStatic();
   }
@@ -1149,6 +1398,10 @@
     });
   }
   function exportGame() {
+    if (state === "native") {
+      say("Game data export works with cartridge games. This game keeps its own saves.");
+      return Promise.resolve(null);
+    }
     if (!currentRom) { say("Load a game first, then export its data."); return Promise.resolve(null); }
     persistSram();
     return buildExport(currentRom).then(function (obj) {
@@ -1391,6 +1644,10 @@
       gameTitle: gameTitle, rom: currentRom || "", gameCode: currentCode,
       speed: speed, ready: ready,
       state: state, message: message,
+      native: state === "native",
+      nativeKey: nativeEntry ? nativeEntry.key : "",
+      nativeTitle: nativeEntry ? nativeEntry.title : "",
+      nativeManifest: NATIVE_CARTS.map(function (c) { return c.key; }),
       msg: msg, msgSeq: msgSeq,
       paused: paused,
       importChoice: !!pendingImport,
@@ -1404,6 +1661,8 @@
   window.GCKeys = function (mask) {
     touchMask = mask | 0;
     if (state === "boot" && touchMask !== 0) skipBoot();
+    // While a native game runs, the deck IS its keyboard.
+    if (state === "native" && nativeEntry) nativeFeedMask(touchMask);
   };
   window.GCSetSpeed = function (n) {
     if (n === 1 || n === 2 || n === 4) { speed = n; log("speed", n + "x"); }
@@ -1413,6 +1672,16 @@
     var gen = startBoot(function () { return loadBundled(name, gen); });
     return true;
   };
+  window.GCBootNative = function (key) {
+    var entry = nativeCart(key);
+    if (!entry) return false;
+    // The page starts loading at the tap, so it loads while the
+    // boot sweep plays; the sweep's load step waits for it.
+    beginNativeLoad(entry);
+    var gen = startBoot(function () { return loadNative(entry); }, "native");
+    return true;
+  };
+  window.GCStopNative = function () { stopNative(); return true; };
   window.GCBootFile = function () {
     fileInput.click();
     return true;
@@ -1497,6 +1766,18 @@
     sramPending: function () { return sramRestorePending; },
     sramBroken: function () { return !!(currentRom && sramBroken[currentRom]); },
     refreshSlots: refreshSlotCache,
+    bootNative: function (key) { return window.GCBootNative(key); },
+    stopNative: stopNative,
+    nativeInfo: function () {
+      return {
+        active: !!nativeEntry && state === "native",
+        key: nativeEntry ? nativeEntry.key : "",
+        url: nativeEntry ? nativeUrl(nativeEntry) : "",
+        fedMask: nativeFedMask,
+        frameDisplay: frame.style.display,
+        frameSrc: frame.getAttribute("src") || ""
+      };
+    },
     hash: fnvHash,
     state: function () { return state; },
     currentRom: function () { return currentRom; },
