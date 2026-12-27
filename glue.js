@@ -963,8 +963,9 @@
   }
   // The game's page navigates once internally (its bootstrap hands
   // over to its game page), so the translator is (re)armed on every
-  // frame load; the guard makes repeats no-ops.
-  frame.addEventListener("load", armGlassTaps);
+  // frame load; the guard makes repeats no-ops. A frame load is also
+  // a layout-settle moment (see settleScreen above).
+  frame.addEventListener("load", function () { armGlassTaps(); settleScreen(); });
   // Begin loading a native game's page (called when the cartridge is
   // tapped, so the page loads while the boot sweep plays). Resolves
   // true when the frame document has loaded; false on timeout, with
@@ -1151,6 +1152,7 @@
         drawError();
       }
       applyScreen();
+      if (p.kind === "native") settleScreen();
     });
   }
   function skipBoot() {
@@ -1311,6 +1313,28 @@
   window.addEventListener("orientationchange", function () {
     setTimeout(applyScreen, 60);
   });
+  // White-strip hardening (Dec 27, 2026): a live cloud-browser check
+  // showed the native picture short of the glass top by ~8% while
+  // every local measurement has the frame exactly on the glass (see
+  // WHITE-STRIP-REPORT.md). One GameCast-side mechanism that can
+  // produce a stale layout in a real browser — a rect registered
+  // against a still-settling window (URL-bar collapse, window
+  // manager resize, compositor lag) — is invisible to the headless
+  // harness, so the layout is re-applied whenever the page
+  // resurfaces and on a short settle series after a native boot.
+  // applyScreen is idempotent: when nothing moved, nothing changes.
+  var settleTimers = [];
+  function settleScreen() {
+    applyScreen();
+    settleTimers.forEach(clearTimeout);
+    settleTimers = [250, 900, 2500].map(function (ms) {
+      return setTimeout(applyScreen, ms);
+    });
+  }
+  window.addEventListener("pageshow", settleScreen);
+  window.addEventListener("focus", settleScreen);
+  if (window.visualViewport)
+    window.visualViewport.addEventListener("resize", applyScreen);
 
   // ---- load-your-own file picker ----
   // The core itself accepts almost any bytes as a "ROM", so a loaded
