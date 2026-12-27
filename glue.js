@@ -49,8 +49,8 @@
 // NATIVE SLOT (SPEC section 10): the shelf also carries native
 // cartridges — our own Godot-built games, starting with Pocket
 // Posse Stage 1. A native cartridge is a page, not a ROM: selecting
-// it loads the game's own page into an iframe fitted to the same
-// screen rect the cartridge canvas uses, after the boot sweep. The
+// it loads the game's own page into an iframe fitted to the shell's
+// full screen window (the glass rect), after the boot sweep. The
 // shell's deck feeds the game synthetic keyboard events (D-pad =
 // arrows, A = Z, B = X, Start = Enter; the game binds physical key
 // codes). Save-anywhere, rewind, speed and filters are
@@ -122,6 +122,9 @@
   var state = "idle";        // idle | boot | game | error
   var message = "";
   var screenRect = null;     // [fx, fy, fw, fh] fractions of the window
+  var glassRect = null;      // the photo's full screen window, same form:
+                             // native games fill it; cartridges use the
+                             // 3:2 screenRect inside it
   var screenVisible = true;
   var pendingLoad = null;    // { fn, gen } — run after sweep; gen is the boot token
   var bootGen = 0;           // stale boot results are discarded (fix g)
@@ -148,8 +151,12 @@
   if (screen && screen.parentNode) screen.parentNode.appendChild(crt);
 
   // The native game's frame: an iframe the glue positions over the
-  // shell's screen window with exactly the rect the cartridge canvas
-  // uses (applyScreen). Play input reaches the game as keyboard
+  // shell's FULL screen window (the glass rect the shell registers
+  // via GCSetGlassRect; the cartridge canvas keeps the 3:2 rect
+  // inside it). The game's own renderer expands to whatever window
+  // it is given — measured standalone at the glass aspects it fills
+  // them with no letterbox of its own — so filling the glass shows
+  // more of the game, undistorted. Play input reaches the game as keyboard
   // events fed from the shell's deck (see the native input section
   // below). The frame itself also takes pointer input: the game's
   // own title and menu screens are pointer-driven by the game's
@@ -1277,13 +1284,17 @@
     crt.style.top = y + "px";
     crt.style.width = w + "px";
     crt.style.height = h + "px";
-    // The native frame takes the cartridge canvas's exact place:
-    // same rect, same visibility rule (the shelf and the menu hide
-    // it through GCSetScreenVisible, like the canvas).
-    frame.style.left = x + "px";
-    frame.style.top = y + "px";
-    frame.style.width = w + "px";
-    frame.style.height = h + "px";
+    // The native frame fills the shell's whole screen window (the
+    // glass rect), not the cartridge's 3:2 rect: the game expands
+    // to fill its window, so the picture reaches the glass edges.
+    // Same visibility rule as the canvas (the shelf and the menu
+    // hide it through GCSetScreenVisible). Falls back to the 3:2
+    // rect if a shell ever runs without registering the glass.
+    var fr = glassRect || screenRect;
+    frame.style.left = (fr[0] * window.innerWidth) + "px";
+    frame.style.top = (fr[1] * window.innerHeight) + "px";
+    frame.style.width = (fr[2] * window.innerWidth) + "px";
+    frame.style.height = (fr[3] * window.innerHeight) + "px";
     frame.style.display = (nativeEntry && state === "native" && screenVisible) ? "block" : "none";
     var dpr = Math.min(window.devicePixelRatio || 1, 2);
     var bw = Math.max(2, Math.round(w * dpr));
@@ -1692,6 +1703,11 @@
     window.__gcScreenRect = screenRect;
     applyScreen();
   };
+  window.GCSetGlassRect = function (fx, fy, fw, fh) {
+    glassRect = [fx, fy, fw, fh];
+    window.__gcGlassRect = glassRect;
+    applyScreen();
+  };
   window.GCSetScreenVisible = function (v) {
     screenVisible = !!v;
     applyScreen();
@@ -1775,6 +1791,7 @@
         url: nativeEntry ? nativeUrl(nativeEntry) : "",
         fedMask: nativeFedMask,
         frameDisplay: frame.style.display,
+        frameFrac: glassRect || screenRect,
         frameSrc: frame.getAttribute("src") || ""
       };
     },
