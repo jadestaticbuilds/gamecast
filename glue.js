@@ -90,12 +90,14 @@
       saveNote: "self" },
     { key: "driven-native", title: "DRIVEN",
       url: "https://jadestaticbuilds.github.io/driven/",
-      saveNote: "none" }
+      saveNote: "self" }
   ];
   // saveNote says, truthfully, what saving means for that game:
-  // "self" — the game keeps its own saves in its own storage;
-  // "none" — the game has no save at all (Driven Stage 0), so the
-  // machine must never tell the player it saves itself.
+  // "self" — the game keeps its own saves in its own storage
+  // (Pocket Posse; Driven since its Stage 1, which saves itself —
+  // Stage 0 had no save and was "none" until then);
+  // "none" — the game has no save at all, so the machine must
+  // never tell the player it saves itself.
   function nativeCart(key) {
     for (var i = 0; i < NATIVE_CARTS.length; i++)
       if (NATIVE_CARTS[i].key === key) return NATIVE_CARTS[i];
