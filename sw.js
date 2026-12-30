@@ -30,3 +30,4 @@ async function stitch(name, count) {
   for (const b of bufs) { out.set(b, off); off += b.byteLength; }
   return new Response(out, { headers: { "Content-Type": TYPES[name] || "application/octet-stream" } });
 }
+// deploy re-trigger 2026-12-30 (no functional change)
