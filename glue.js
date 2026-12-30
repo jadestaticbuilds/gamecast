@@ -1392,6 +1392,34 @@
   if (window.visualViewport)
     window.visualViewport.addEventListener("resize", applyScreen);
 
+  // ---- safe-area bottom clearance (layout option 2, Dec 30, 2026) ----
+  // The shell pins its utility deck to the bottom of the viewport
+  // with real clearance for the phone's gesture bar / home
+  // indicator: max(34px, 10px + env(safe-area-inset-bottom)) — the
+  // standing rule (env() alone reads 0 on Android Chrome, so the
+  // 34px floor is baked in here, never the raw inset). A hidden
+  // probe element measures the inset the CSS way; the shell polls
+  // window.GCSafeBottom() and re-runs its layout when it changes.
+  var safeProbe = document.createElement("div");
+  safeProbe.style.cssText = "position:fixed;left:0;bottom:0;width:1px;" +
+    "height:env(safe-area-inset-bottom, 0px);visibility:hidden;pointer-events:none;";
+  document.body.appendChild(safeProbe);
+  var safeBottomCache = -1;
+  function measureSafeBottom() {
+    var inset = safeProbe.offsetHeight || 0;
+    safeBottomCache = Math.max(34, 10 + Math.round(inset));
+    return safeBottomCache;
+  }
+  window.GCSafeBottom = function () {
+    return safeBottomCache < 0 ? measureSafeBottom() : safeBottomCache;
+  };
+  window.addEventListener("resize", measureSafeBottom);
+  window.addEventListener("orientationchange", function () {
+    setTimeout(measureSafeBottom, 60);
+  });
+  if (window.visualViewport)
+    window.visualViewport.addEventListener("resize", measureSafeBottom);
+
   // ---- load-your-own file picker ----
   // The core itself accepts almost any bytes as a "ROM", so a loaded
   // file is first checked against the GBA cartridge header: the fixed
