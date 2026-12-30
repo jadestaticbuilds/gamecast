@@ -39,7 +39,7 @@ body {
 }
 
 #status {
-	background-color: #080a09;
+	background-color: #131314;
 	display: flex;
 	flex-direction: column;
 	justify-content: center;
@@ -94,14 +94,21 @@ body {
 /* GameCast Stage 2 injections: no tap-text-selection (standing rule);
    the Godot canvas is the whole page; the core screen canvas floats
    over the shell's screen window (positioned by glue.js from the
-   fractional rect the shell registers) and never takes input. */
+   fractional rect the shell registers) and never takes input.
+   Layout option 2 (Dec 30, 2026): the canvas tracks the DYNAMIC
+   viewport height (vh fallback first) so the mobile address bar
+   showing/hiding does not shift the layout, and the page backdrop
+   is the shell photo's own dark backdrop tone (#131314, the
+   portrait texture's outer-frame median — the shell also sets the
+   matching clear color per orientation) instead of flat black. */
 html, body { height: 100%; }
 body {
   -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
-  overflow: hidden; touch-action: none; background: #07090a;
+  overflow: hidden; touch-action: none; background: #131314;
 }
+#status { background-color: #131314; }
 #canvas {
-  position: fixed; inset: 0; width: 100vw; height: 100vh; display: block;
+  position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh; display: block;
 }
 #gc-screen {
   position: fixed; z-index: 5; pointer-events: none; display: none;
@@ -129,7 +136,7 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"canvas":document.getElementById('canvas'),"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":2861668,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"canvas":document.getElementById('canvas'),"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":2862596,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
