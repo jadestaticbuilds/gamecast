@@ -90,12 +90,16 @@
       saveNote: "self" },
     { key: "driven-native", title: "DRIVEN",
       url: "https://jadestaticbuilds.github.io/driven/",
+      saveNote: "self" },
+    { key: "glitch-snake-native", title: "GLITCH SNAKE",
+      url: "https://jadestaticbuilds.github.io/glitch-snake/",
       saveNote: "self" }
   ];
   // saveNote says, truthfully, what saving means for that game:
   // "self" — the game keeps its own saves in its own storage
   // (Pocket Posse; Driven since its Stage 1, which saves itself —
-  // Stage 0 had no save and was "none" until then);
+  // Stage 0 had no save and was "none" until then; Glitch Snake,
+  // which keeps its own high scores and history in localStorage);
   // "none" — the game has no save at all, so the machine must
   // never tell the player it saves itself.
   function nativeCart(key) {
