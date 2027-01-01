@@ -93,8 +93,17 @@
       saveNote: "self" },
     { key: "glitch-snake-native", title: "GLITCH SNAKE",
       url: "https://jadestaticbuilds.github.io/glitch-snake/",
-      saveNote: "self" }
+      saveNote: "self",
+      keys: { START: ["Space", " "] } }
   ];
+  // keys (optional) overrides the shared deck->keyboard map below
+  // for one cartridge, named by deck button: { START: [code, key] }.
+  // Glitch Snake needs it: the game starts a run on Space and does
+  // not bind Enter at all, so the deck's Start (Enter everywhere
+  // else) did nothing in it — George's phone report, Jan 1, 2027;
+  // reproduced and proven in SNAKE-START-FIX-REPORT.md. Its arrows
+  // already match the shared map, and Z/X are unbound in the game,
+  // so START is the only override.
   // saveNote says, truthfully, what saving means for that game:
   // "self" — the game keeps its own saves in its own storage
   // (Pocket Posse; Driven since its Stage 1, which saves itself —
@@ -893,7 +902,9 @@
   // bind the same keys (Pocket Posse: arrows/WASD walk, Z
   // talk/confirm, X menu; Driven: arrows/WASD drive, Z handbrake /
   // get in, X get out / run, Enter pause): D-pad = arrows, A = Z,
-  // B = X, Start = Enter. Select, L and R have no keyboard meaning
+  // B = X, Start = Enter (a cartridge whose game binds different
+  // keys overrides its pair in its manifest entry — see
+  // nativeKeyFor). Select, L and R have no keyboard meaning
   // in these games and stay unmapped. Events carry the physical
   // `code` the game's InputMap binds (physical_keycode), plus the
   // matching `key`, and are dispatched on the game's canvas so they
@@ -920,13 +931,24 @@
     } catch (e) { return; }
     target.dispatchEvent(ev);
   }
+  // The key pair a deck bit feeds for the running cartridge: the
+  // cartridge's own manifest override when it declares one for that
+  // button, else the shared NATIVE_KEYS map.
+  function nativeKeyFor(bit) {
+    var o = nativeEntry && nativeEntry.keys;
+    if (o) {
+      for (var name in KEY)
+        if (KEY[name] === bit && o[name]) return o[name];
+    }
+    return NATIVE_KEYS[bit];
+  }
   function nativeFeedMask(mask) {
     if (!nativeEntry) return;
     var diff = mask ^ nativeFedMask;
     for (var bit in NATIVE_KEYS) {
       var b = +bit;
       if (diff & b) {
-        var kd = NATIVE_KEYS[bit];
+        var kd = nativeKeyFor(b);
         nativeKeyEvent(kd[0], kd[1], !!(mask & b));
       }
     }
