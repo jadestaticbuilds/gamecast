@@ -94,6 +94,7 @@
     { key: "glitch-snake-native", title: "GLITCH SNAKE",
       url: "https://jadestaticbuilds.github.io/glitch-snake/",
       saveNote: "self",
+      stick4: true,
       keys: { START: ["Space", " "] } }
   ];
   // keys (optional) overrides the shared deck->keyboard map below
@@ -942,8 +943,56 @@
     }
     return NATIVE_KEYS[bit];
   }
+  // stick4 cartridges (Glitch Snake): the deck stick quantizes to
+  // 8 ways, so it can present diagonal bit pairs (Up+Right). Snake
+  // reads plain arrow keys and queues every turn it hears, so a
+  // diagonal split into two keydowns can queue a junk turn ahead of
+  // the intended one (a flick into the NE sector while running Right
+  // fired Right then Up in bit order — two queued turns, the second
+  // unmeant). For a stick4 cartridge the feed collapses diagonals
+  // before diffing, so the game only ever hears one cardinal at a
+  // time:
+  // - one new bit (a sweep into a diagonal): the new bit is the
+  //   latest intent; the diagonal collapses to it.
+  // - both bits new in one step (a tap straight into a corner
+  //   sector): of the pair, exactly one is neither the last
+  //   direction actually fed nor its opposite — that one is the
+  //   turn the flick means, and it alone is fed. With no direction
+  //   history yet, the pair passes through unchanged.
+  var s4prevDir = 0, s4lastDir = 0, s4fedDir = 0;
+  var DIRBITS = KEY.RIGHT | KEY.LEFT | KEY.UP | KEY.DOWN;
+  var S4OPP = {};
+  S4OPP[KEY.RIGHT] = KEY.LEFT; S4OPP[KEY.LEFT] = KEY.RIGHT;
+  S4OPP[KEY.UP] = KEY.DOWN; S4OPP[KEY.DOWN] = KEY.UP;
+  function stick4Collapse(mask) {
+    var d = mask & DIRBITS;
+    var nd = d & ~s4prevDir;
+    s4prevDir = d;
+    if (nd && (nd & (nd - 1)) === 0) {
+      s4lastDir = nd;
+      if (d && (d & (d - 1)) !== 0) return (mask & ~DIRBITS) | nd;
+      return mask;
+    }
+    if (nd && (nd & (nd - 1)) !== 0) {
+      if (s4fedDir) {
+        var bits = [KEY.RIGHT, KEY.LEFT, KEY.UP, KEY.DOWN];
+        for (var i = 0; i < bits.length; i++) {
+          var b = bits[i];
+          if ((d & b) && b !== s4fedDir && b !== S4OPP[s4fedDir]) {
+            s4lastDir = b;
+            return (mask & ~DIRBITS) | b;
+          }
+        }
+      }
+      return mask;
+    }
+    if (d && (d & (d - 1)) !== 0 && s4lastDir && (d & s4lastDir))
+      return (mask & ~DIRBITS) | s4lastDir;
+    return mask;
+  }
   function nativeFeedMask(mask) {
     if (!nativeEntry) return;
+    if (nativeEntry.stick4) mask = stick4Collapse(mask);
     var diff = mask ^ nativeFedMask;
     for (var bit in NATIVE_KEYS) {
       var b = +bit;
@@ -953,10 +1002,13 @@
       }
     }
     nativeFedMask = mask;
+    var fd = mask & DIRBITS;
+    if (fd && (fd & (fd - 1)) === 0) s4fedDir = fd;
   }
   function nativeReleaseAll() {
     if (nativeFedMask) nativeFeedMask(0);
     nativeFedMask = 0;
+    s4prevDir = 0; s4lastDir = 0; s4fedDir = 0;
   }
   // ---- analog stick feed (for games that take a steering vector) ----
   // The shell's joystick computes a continuous vector, not just the
